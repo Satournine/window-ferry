@@ -3,7 +3,10 @@ set -euo pipefail
 project_root="$(cd "$(dirname "$0")/.." && pwd)"
 build_root="${FERRY_BUILD_ROOT:-$project_root/Build}"
 output_root="${1:-$project_root}"
-signing_identity="${FERRY_SIGN_IDENTITY:--}"
+# A self-signed certificate with this name keeps macOS permissions across rebuilds; see README.
+local_identity="-"
+[[ "$(security find-identity -p codesigning 2>/dev/null)" == *'"Window Ferry Local"'* ]] && local_identity="Window Ferry Local"
+signing_identity="${FERRY_SIGN_IDENTITY:-$local_identity}"
 mkdir -p "$build_root" "$output_root"
 export CLANG_MODULE_CACHE_PATH="$build_root/clang-cache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$build_root/swift-cache"
@@ -32,13 +35,11 @@ mkdir -p "$staging_app/Contents/MacOS" "$staging_app/Contents/Resources"
 cp "$bin_path/WindowFerry" "$staging_app/Contents/MacOS/WindowFerry"
 cp "$project_root/Resources/Info.plist" "$staging_app/Contents/Info.plist"
 cp "$project_root/Resources/AppIcon.icns" "$staging_app/Contents/Resources/AppIcon.icns"
+# Symbols are most of the binary. The copy in $bin_path keeps them, for reading crash reports.
+strip -rSTx "$staging_app/Contents/MacOS/WindowFerry"
 codesign --force --options runtime --sign "$signing_identity" --identifier io.github.satournine.WindowFerry "$staging_app"
 codesign --verify --strict "$staging_app"
-if [[ -e "$app_path" ]]; then
-    previous_root="$(mktemp -d "$build_root/PreviousApp.XXXXXX")"
-    mv "$app_path" "$previous_root/Window Ferry.app"
-    print "Previous app preserved in $previous_root"
-fi
+rm -rf -- "$app_path"  # Only now that its replacement is signed and verified.
 mv "$staging_app" "$app_path"
 codesign --verify --strict "$app_path"
 record_inputs > "$build_root/PackagedApp.txt"

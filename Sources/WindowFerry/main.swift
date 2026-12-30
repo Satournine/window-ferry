@@ -1,9 +1,11 @@
 import AppKit
 import SwiftUI
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var item: NSStatusItem!
     private var menu: MenuPanelController!
+    private var dockList: DockListController!
     private var settings: NSWindow?
     private var model: FerryModel!
 
@@ -12,9 +14,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard quitOtherCopies() else { NSApp.terminate(nil); return }
         model = FerryModel()
         menu = MenuPanelController()
+        dockList = DockListController(model: model)
         menu.onClose = { [weak self] in self?.model.menuClosed() }
         model.showSettings = { [weak self] in self?.showSettings() }
+        model.openMenu = { [weak self] in self?.openMenu() }
         model.closeMenu = { [weak self] in self?.menu.close() }
+        NSApp.mainMenu = mainMenu()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             button.image = Self.statusIcon()
@@ -22,9 +27,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.target = self; button.action = #selector(toggleMenu)
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
-        // First run: show the panel so the Accessibility setup is visible.
-        if !model.trusted { openMenuWhenIconIsPlaced() }
+        // macOS asks right away and lists the app in Settings; the panel opens by itself once access is on.
+        if !model.trusted { model.requestAccessibility() }
     }
+
+    /// Never drawn for a menu-bar app, but it supplies ⌘C/⌘V in search, ⌘W, ⌘, and ⌘Q while a Ferry window has focus.
+    private func mainMenu() -> NSMenu {
+        func submenu(_ title: String, _ items: [NSMenuItem]) -> NSMenuItem {
+            let parent = NSMenuItem(), menu = NSMenu(title: title)
+            items.forEach(menu.addItem)
+            parent.submenu = menu
+            return parent
+        }
+        let settings = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        settings.target = self
+        settings.allowsAutomaticKeyEquivalentLocalization = false  // Otherwise ⌘, becomes ⌘ö on a Turkish layout, for example.
+        let main = NSMenu()
+        main.addItem(submenu("Window Ferry", [
+            settings, NSMenuItem(title: "Quit Window Ferry", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        ]))
+        main.addItem(submenu("Edit", [
+            NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z"),
+            NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z"),
+            NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"),
+            NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"),
+            NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"),
+            NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        ]))
+        main.addItem(submenu("Window", [
+            NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        ]))
+        return main
+    }
+    @objc private func openSettings() { menu.close(); showSettings() }
 
     /// Menu-bar glyph matching the app icon: a window riding a ferry hull over a wave.
     /// Template image, so macOS tints it for light, dark, and tinted menu bars.
@@ -78,7 +113,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleMenu() {
         if menu.isShown { menu.close() }
-        else { openMenu(at: NSEvent.mouseLocation) }
+        else if !menu.justLostFocus {
+            // Keyboard and VoiceOver can press the icon while the pointer is on another display.
+            let type = NSApp.currentEvent?.type
+            openMenu(at: type == .leftMouseUp || type == .rightMouseUp ? NSEvent.mouseLocation : nil)
+        }
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         openMenu()
@@ -88,12 +127,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var iconCenter: NSPoint? {
         guard let frame = item.button?.window?.frame, frame.height > 0 else { return nil }
         return NSPoint(x: frame.midX, y: frame.midY)
-    }
-
-    /// At launch the menu bar places the icon a moment later (~0.1 s); wait briefly so the panel opens under it.
-    private func openMenuWhenIconIsPlaced(attempts: Int = 10) {
-        guard iconCenter == nil, attempts > 0 else { openMenu(); return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.openMenuWhenIconIsPlaced(attempts: attempts - 1) }
     }
 
     /// A click opens at the pointer: every display's menu bar has its own copy of the icon, and the
@@ -107,14 +140,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showSettings() {
         if settings == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 520),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 640),
                                   styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-            window.title = "Settings"
+            window.title = "Window Ferry Settings"
             window.contentViewController = NSHostingController(rootView: FerrySettings(model: model))
             window.isReleasedWhenClosed = false
             settings = window
         }
-        if let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }), let settings {
+        if let settings, !settings.isVisible, let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) {
             let area = screen.visibleFrame
             settings.setFrameOrigin(NSPoint(x: area.midX - settings.frame.width / 2, y: area.midY - settings.frame.height / 2))
         }
@@ -123,7 +156,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+MainActor.assumeIsolated {
+    let delegate = AppDelegate()
+    NSApplication.shared.delegate = delegate
+    withExtendedLifetime(delegate) { NSApplication.shared.run() }  // NSApplication holds its delegate weakly.
+}

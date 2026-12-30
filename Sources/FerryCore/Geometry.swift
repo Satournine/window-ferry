@@ -69,6 +69,13 @@ public enum Geometry {
             ?? available.first { $0.id == preferred } ?? available.first
     }
 
+    /// Saved choices, minus `fallback` when they would leave every connected display unavailable.
+    /// The saved set itself is never edited here, so a display that briefly disconnects can't erase a choice.
+    public static func effectiveIgnored(saved: Set<String>, displays: [Display], fallback: String?) -> Set<String> {
+        guard let first = displays.first, displays.allSatisfy({ saved.contains($0.id) }) else { return saved }
+        return saved.subtracting([fallback ?? first.id])
+    }
+
     public static func adjacent(to source: String, direction: Int, displays: [Display],
                                 ignored: Set<String>) -> Display? {
         let ordered = displays.sorted {

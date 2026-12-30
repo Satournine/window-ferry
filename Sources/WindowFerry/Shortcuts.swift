@@ -3,12 +3,13 @@ import Carbon
 import SwiftUI
 
 enum ShortcutAction: UInt32, CaseIterable, Identifiable {
-    case previous = 1, next = 2, bringHere = 3
+    case previous = 1, next = 2, bringHere = 3, openPanel = 4
     var id: UInt32 { rawValue }
     var title: String {
-        switch self { case .previous: return "Move to previous display"; case .next: return "Move to next display"; case .bringHere: return "Bring focused window here" }
+        switch self { case .previous: return "Move to previous display"; case .next: return "Move to next display"; case .bringHere: return "Bring focused window here"; case .openPanel: return "Open or close the panel" }
     }
-    var defaultShortcut: Shortcut {
+    var defaultShortcut: Shortcut? {
+        guard self != .openPanel else { return nil }  // Optional extra: claiming a fourth combination unasked could clash with other apps.
         let code: UInt32 = self == .previous ? 123 : self == .next ? 124 : 4
         return Shortcut(keyCode: code, modifiers: UInt32(controlKey | optionKey | shiftKey), label: self == .previous ? "←" : self == .next ? "→" : "H")
     }
@@ -28,6 +29,14 @@ struct Shortcut: Codable, Equatable {
     }
     func sameKeys(as other: Shortcut) -> Bool { keyCode == other.keyCode && modifiers == other.modifiers }
 
+    /// A Turkish layout has separate "i" and "ı" keys, and plain uppercasing would label both "I".
+    private static var layoutLocale: Locale {
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let value = TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages),
+              let language = (Unmanaged<CFArray>.fromOpaque(value).takeUnretainedValue() as? [String])?.first else { return .current }
+        return Locale(identifier: language)
+    }
+
     static func from(_ event: NSEvent) -> Shortcut? {
         let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
         // Control or Command avoids character-entry combinations and OS-version restrictions.
@@ -40,13 +49,15 @@ struct Shortcut: Codable, Equatable {
         let arrows: [UInt16: String] = [123: "←", 124: "→", 125: "↓", 126: "↑"]
         let label: String
         if let arrow = arrows[event.keyCode] { label = arrow }
-        else if let chars = event.characters(byApplyingModifiers: [])?.uppercased(), chars.count == 1,
+        else if let chars = event.characters(byApplyingModifiers: [])?.uppercased(with: layoutLocale), chars.count == 1,
                 chars.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }) { label = chars }
         else { return nil }
         return Shortcut(keyCode: UInt32(event.keyCode), modifiers: modifiers, label: label)
     }
 }
 
+/// Lives as long as the app, so its event handler is never removed.
+@MainActor
 final class HotKeys {
     private var handler: EventHandlerRef?
     private var registrations: [EventHotKeyRef] = []
@@ -89,14 +100,10 @@ final class HotKeys {
         }
         return failures
     }
-
-    deinit {
-        unregister()
-        if let handler { RemoveEventHandler(handler) }
-    }
 }
 
 struct ShortcutRecorder: NSViewRepresentable {
+    let name: String
     let shortcut: Shortcut?
     let onChange: (Shortcut?) -> Void
     let onRecording: (Bool) -> Void
@@ -104,6 +111,7 @@ struct ShortcutRecorder: NSViewRepresentable {
     func makeNSView(context: Context) -> RecorderButton {
         let button = RecorderButton()
         button.onChange = onChange; button.onRecording = onRecording
+        button.setAccessibilityLabel("\(name) shortcut")
         return button
     }
     func updateNSView(_ view: RecorderButton, context: Context) {
@@ -120,13 +128,13 @@ final class RecorderButton: NSButton {
     var recording = false
     private var windowObserver: NSObjectProtocol?
     override var acceptsFirstResponder: Bool { true }
+    override var title: String { didSet { setAccessibilityValue(title) } }
 
     init() {
         super.init(frame: .zero)
         bezelStyle = .rounded
         target = self; action = #selector(begin)
         toolTip = "Click, then press Control or Command with a letter, number, or arrow. Escape cancels; Delete clears."
-        setAccessibilityLabel("Record keyboard shortcut")
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override func viewDidMoveToWindow() {
@@ -135,10 +143,9 @@ final class RecorderButton: NSButton {
         if recording { finish() }
         guard let window else { windowObserver = nil; return }
         windowObserver = NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
-            if self?.recording == true { self?.finish() }
+            MainActor.assumeIsolated { if self?.recording == true { self?.finish() } }
         }
     }
-    deinit { if let windowObserver { NotificationCenter.default.removeObserver(windowObserver) } }
     @objc private func begin() {
         window?.makeFirstResponder(self)
         recording = true; title = "Press shortcut…"; onRecording?(true)

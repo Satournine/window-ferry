@@ -1,6 +1,7 @@
 import AppKit
 import FerryCore
 
+@MainActor
 enum Displays {
     static func snapshot() -> [Display] {
         let screens = NSScreen.screens

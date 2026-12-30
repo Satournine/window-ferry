@@ -11,20 +11,27 @@ private final class MenuPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
     override func cancelOperation(_ sender: Any?) { dismiss?() }
+    // Borderless windows refuse Close by default; route ⌘W to the same dismissal as Escape.
+    override func performClose(_ sender: Any?) { dismiss?() }
+    override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        menuItem.action == #selector(performClose(_:)) || super.validateMenuItem(menuItem)
+    }
 }
 
 /// A menu-like panel explicitly bounded to the clicked screen, independent of status-item replicas.
-final class MenuPanelController: NSObject, NSWindowDelegate {
+@MainActor
+final class MenuPanelController {
     private let panel: MenuPanel
-    private var screenObserver: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
+    private var lostFocusAt = Date.distantPast
     private var presented = false
     var onClose: (() -> Void)?
     var isShown: Bool { presented && panel.isVisible }
+    /// True right after a click elsewhere closed the panel. If that click was on the menu-bar icon, it must not reopen it.
+    var justLostFocus: Bool { Date().timeIntervalSince(lostFocusAt) < 0.5 }
 
-    override init() {
+    init() {
         panel = MenuPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        super.init()
-        panel.delegate = self
         panel.dismiss = { [weak self] in self?.close() }
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
@@ -39,9 +46,17 @@ final class MenuPanelController: NSObject, NSWindowDelegate {
         panel.isMovableByWindowBackground = true
         panel.animationBehavior = .none
         panel.title = "Window Ferry"
-        screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.close()
-        }
+        observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.close() }
+        })
+        // Like any menu: clicking elsewhere or switching apps dismisses it. Its own pop-up menus don't take key focus.
+        observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.presented else { return }
+                self.lostFocusAt = Date()
+                self.close()
+            }
+        })
     }
 
     @discardableResult
@@ -59,7 +74,9 @@ final class MenuPanelController: NSObject, NSWindowDelegate {
         panel.setFrame(start, display: false)
         presented = true
         panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(host)
+        // Ready to type a window name straight away, like Spotlight.
+        host.layoutSubtreeIfNeeded()
+        panel.makeFirstResponder(Self.searchField(in: host) ?? host)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.15
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -70,8 +87,12 @@ final class MenuPanelController: NSObject, NSWindowDelegate {
         return true
     }
 
+    private static func searchField(in view: NSView) -> NSSearchField? {
+        view as? NSSearchField ?? view.subviews.lazy.compactMap(searchField).first
+    }
+
     /// Liquid Glass on macOS 26 and later; the classic popover material before that.
-    private static func glass(around content: NSView, cornerRadius: CGFloat) -> NSView {
+    static func glass(around content: NSView, cornerRadius: CGFloat) -> NSView {
         if #available(macOS 26, *) {
             let glass = NSGlassEffectView()
             glass.cornerRadius = cornerRadius
@@ -99,17 +120,11 @@ final class MenuPanelController: NSObject, NSWindowDelegate {
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
             panel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
-            guard let self, !self.presented else { return }  // Reopened while fading out.
-            self.panel.orderOut(nil)
-            self.panel.contentView = nil  // A hidden SwiftUI host would keep re-rendering on every model change.
+            MainActor.assumeIsolated {
+                guard let self, !self.presented else { return }  // Reopened while fading out.
+                self.panel.orderOut(nil)
+                self.panel.contentView = nil  // A hidden SwiftUI host would keep re-rendering on every model change.
+            }
         })
-    }
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        close()
-        return false
-    }
-
-    deinit {
-        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
     }
 }

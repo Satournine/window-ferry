@@ -19,11 +19,13 @@ struct RoutingConfiguration {
 struct ScanResult {
     var windows: [ManagedWindow]
     var unavailableApps: [String]
-    var observerFailures: Int
 }
 
+struct MoveOutcome { let message: String; let succeeded: Bool }
+
 /// AX messaging is confined to one worker queue. The menu never waits on another app.
-final class WindowService {
+/// Unchecked: every stored property is used only on that queue, except `onAutomaticResult`.
+final class WindowService: @unchecked Sendable {
     private let queue = DispatchQueue(label: "io.github.satournine.accessibility", qos: .userInitiated)
     private var configuration = RoutingConfiguration()
     private var apps: [pid_t: String] = [:]
@@ -34,13 +36,13 @@ final class WindowService {
     private var failedObservers: Set<pid_t> = []
     private var baselinePending: Set<pid_t> = []
     private var quietUntil = DispatchTime.now()
-    var onAutomaticResult: ((String) -> Void)?
+    @MainActor var onAutomaticResult: ((String) -> Void)?
 
     func configure(apps records: [AppRecord], configuration next: RoutingConfiguration) {
         queue.async { [self] in
             let wasMonitoring = monitoring
             configuration = next
-            apps = Dictionary(uniqueKeysWithValues: records.map { ($0.pid, $0.name) })
+            apps = Dictionary(records.map { ($0.pid, $0.name) }, uniquingKeysWith: { first, _ in first })
             discovery.remove { apps[$0.pid] == nil }
             baselinePending = baselinePending.filter { apps[$0] != nil }
             failedObservers = failedObservers.filter { apps[$0] != nil }
@@ -69,7 +71,7 @@ final class WindowService {
         }
     }
 
-    func scan(completion: @escaping (ScanResult) -> Void) {
+    func scan(completion: @escaping @MainActor @Sendable (ScanResult) -> Void) {
         queue.async { [self] in
             var windows: [ManagedWindow] = [], failures: [String] = []
             if AXIsProcessTrusted() {
@@ -81,8 +83,18 @@ final class WindowService {
                     }
                 }
             }
-            let result = ScanResult(windows: windows, unavailableApps: failures, observerFailures: failedObservers.count)
+            let result = ScanResult(windows: windows, unavailableApps: failures)
             DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    /// The listable windows of one app (or several copies of it), frontmost first as the app reports them.
+    func windows(of pids: [pid_t], completion: @escaping @MainActor @Sendable ([ManagedWindow]) -> Void) {
+        queue.async { [self] in
+            let found = pids.flatMap { pid in
+                (AX.windows(pid: pid) ?? []).compactMap { AX.inspect(WindowID(pid: pid, element: $0), app: apps[pid] ?? "App", displays: configuration.displays) }
+            }.filter { !$0.unsupported }
+            DispatchQueue.main.async { completion(found) }
         }
     }
 
@@ -101,6 +113,7 @@ final class WindowService {
     }
 
     private func discoverAll() {
+        guard monitoring else { return }
         for pid in apps.keys { if let elements = AX.windows(pid: pid) { discover(pid, elements) } }
     }
 
@@ -160,11 +173,11 @@ final class WindowService {
                 return
             }
             guard window.restriction == nil, window.minimized == false, let target = configuration.destination else { return }
-            performMove(id, targetID: target.id, restore: false, activate: false) { [weak self] result in
+            performMove(id, targetID: target.id, restore: false) { [weak self] result in
                 // This completion runs on the worker queue; successful routing never takes focus.
                 switch result {
                 case .success: self?.announce("Routed a new \(name) window to \(target.name).")
-                case .failure(let error): self?.announce("Couldn’t route a new \(name) window: \(error.message)")
+                case .failure(let error): self?.announce("Couldn’t route a new \(name) window: \(error.localizedDescription)")
                 }
             }
         }
@@ -174,133 +187,185 @@ final class WindowService {
         DispatchQueue.main.async { [weak self] in self?.onAutomaticResult?(message) }
     }
 
-    struct MoveError: Error { let message: String }
-    struct MoveSuccess { let note: String? }
+    private struct MoveError: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+    /// A window whose new position was accepted by its app but not yet confirmed.
+    private struct Placement { let id: WindowID; let targetID: String; let origin: CGPoint }
 
-    func move(_ id: WindowID, targetID: String, restore: Bool, completion: @escaping (String) -> Void) {
-        queue.async { [self] in
-            // Menu moves leave the user's focus alone so the Ferry panel remains usable.
-            performMove(id, targetID: targetID, restore: restore, activate: false) { [self] result in
-                let message: String
-                switch result {
-                case .success(let result):
-                    let name = configuration.displays.first { $0.id == targetID }?.name ?? "the selected display"
-                    message = result.note ?? "Moved window to \(name)."
-                case .failure(let error): message = error.message
-                }
-                DispatchQueue.main.async { completion(message) }
-            }
+    private func finish(_ message: String, succeeded: Bool = false, _ completion: @escaping @MainActor @Sendable (MoveOutcome) -> Void) {
+        DispatchQueue.main.async { completion(MoveOutcome(message: message, succeeded: succeeded)) }
+    }
+
+    private func finish(_ result: Result<Bool, Error>, targetID: String, _ completion: @escaping @MainActor @Sendable (MoveOutcome) -> Void) {
+        switch result {
+        case .success(let oversized):
+            let name = configuration.displays.first { $0.id == targetID }?.name ?? "the selected display"
+            finish(oversized ? "Moved the title bar to \(name); the app’s minimum size exceeds that display." : "Moved window to \(name).",
+                   succeeded: true, completion)
+        case .failure(let error): finish(error.localizedDescription, completion)
         }
     }
 
-    func bringAll(from sourceID: String, to targetID: String, completion: @escaping (String) -> Void) {
+    /// Menu moves leave the user's focus alone so the Ferry panel remains usable.
+    func move(_ id: WindowID, targetID: String, restore: Bool, completion: @escaping @MainActor @Sendable (MoveOutcome) -> Void) {
         queue.async { [self] in
-            guard AXIsProcessTrusted() else { DispatchQueue.main.async { completion("Enable Accessibility to move windows.") }; return }
-            var candidates: [WindowID] = []
-            var skipped = 0, unreadable = 0
+            performMove(id, targetID: targetID, restore: restore) { [self] in finish($0, targetID: targetID, completion) }
+        }
+    }
+
+    func moveAll(from sourceID: String, to targetID: String, completion: @escaping @MainActor @Sendable (MoveOutcome) -> Void) {
+        queue.async { [self] in
+            guard AXIsProcessTrusted() else { finish("Enable Accessibility to move windows.", completion); return }
+            var placed: [Placement] = []
+            var skipped = 0, failed = 0, unreadable = 0
             for (pid, name) in apps {
                 guard let elements = AX.windows(pid: pid) else { unreadable += 1; continue }
                 for element in elements {
                     let id = WindowID(pid: pid, element: element)
                     guard let window = AX.inspect(id, app: name, displays: configuration.displays), window.displayID == sourceID else { continue }
-                    if window.restriction != nil || window.minimized != false { skipped += 1 }
-                    else { candidates.append(id) }
+                    guard window.ready else { skipped += 1; continue }
+                    do { placed.append(try place(id, on: targetID)) } catch { failed += 1 }
                 }
             }
-            moveBatch(candidates, targetID: targetID, moved: 0, skipped: skipped, failed: 0, unreadable: unreadable, completion: completion)
+            confirm(placed) { [self, placed, skipped, failed, unreadable] unconfirmed in
+                let failed = failed + unconfirmed
+                let moved = placed.count - unconfirmed
+                let name = configuration.displays.first { $0.id == targetID }?.name ?? "the selected display"
+                var parts = ["Moved \(moved) \(moved == 1 ? "window" : "windows") to \(name)"]
+                if skipped > 0 { parts.append("\(skipped) skipped") }
+                if failed > 0 { parts.append("\(failed) failed") }
+                if unreadable > 0 { parts.append("\(unreadable) \(unreadable == 1 ? "app" : "apps") unreadable") }
+                finish(parts.joined(separator: " · "), succeeded: failed == 0, completion)
+            }
         }
     }
 
-    private func moveBatch(_ ids: [WindowID], targetID: String, moved: Int, skipped: Int, failed: Int,
-                           unreadable: Int, completion: @escaping (String) -> Void) {
-        guard let first = ids.first else {
-            let message = "\(moved) moved · \(skipped) skipped · \(failed) failed" + (unreadable > 0 ? " · \(unreadable) apps unreadable" : "")
-            DispatchQueue.main.async { completion(message) }
-            return
-        }
-        performMove(first, targetID: targetID, restore: false, activate: false) { [self] result in
-            let success: Bool
-            switch result { case .success: success = true; case .failure: success = false }
-            moveBatch(Array(ids.dropFirst()), targetID: targetID, moved: moved + (success ? 1 : 0), skipped: skipped,
-                      failed: failed + (success ? 0 : 1), unreadable: unreadable, completion: completion)
-        }
-    }
-
-    func moveFocused(pid: pid_t?, direction: Int?, here: String?, completion: @escaping (String) -> Void) {
+    /// Brings one exact window forward on the display it is already on, restoring it first if minimized.
+    func focus(_ id: WindowID, completion: @escaping @MainActor @Sendable (MoveOutcome) -> Void) {
         queue.async { [self] in
-            guard AXIsProcessTrusted() else { DispatchQueue.main.async { completion("Enable Accessibility to use window shortcuts.") }; return }
-            guard let pid else { DispatchQueue.main.async { completion("No foreground app window.") }; return }
+            guard AXIsProcessTrusted() else { finish("Enable Accessibility to open windows.", completion); return }
+            if AX.value(id.element, kAXMinimizedAttribute) as? Bool == true {
+                let restored = AXUIElementSetAttributeValue(id.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                guard restored == .success else { finish(AX.errorText(restored), completion); return }
+            }
+            // Pick the window inside its app before activating, so the app's previous window doesn't come forward instead.
+            let main = AXUIElementSetAttributeValue(id.element, kAXMainAttribute as CFString, kCFBooleanTrue)
+            let raised = AXUIElementPerformAction(id.element, kAXRaiseAction as CFString)
+            guard main == .success || raised == .success else { finish(AX.errorText(raised), completion); return }
+            let application = AXUIElementCreateApplication(id.pid)
+            AXUIElementSetMessagingTimeout(application, 0.2)
+            _ = AXUIElementSetAttributeValue(application, kAXHiddenAttribute as CFString, kCFBooleanFalse)
+            // macOS 14+ may ignore activate() from an app that isn't active itself, as the panel's never is; AX is not limited that way.
+            if AXUIElementSetAttributeValue(application, kAXFrontmostAttribute as CFString, kCFBooleanTrue) != .success {
+                NSRunningApplication(processIdentifier: id.pid)?.activate(options: [])
+            }
+            finish("Opened \(apps[id.pid] ?? "window").", succeeded: true, completion)
+        }
+    }
+
+    /// Confirms a whole batch after one shared wait, giving slow apps a second chance. Reports how many never settled.
+    private func confirm(_ pending: [Placement], retry: Bool = true, completion: @escaping @Sendable (Int) -> Void) {
+        queue.asyncAfter(deadline: .now() + (retry ? 0.2 : 0.5)) { [self] in
+            let unsettled = pending.filter { placement in
+                do { _ = try verify(placement); return false } catch { return true }
+            }
+            if retry && !unsettled.isEmpty { confirm(unsettled, retry: false, completion: completion) }
+            else { completion(unsettled.count) }
+        }
+    }
+
+    /// `direction` picks the previous or next display; nil brings the window to `here`.
+    func moveFocused(pid: pid_t?, direction: Int?, here: String?, completion: @escaping @MainActor @Sendable (MoveOutcome) -> Void) {
+        queue.async { [self] in
+            guard AXIsProcessTrusted() else { finish("Enable Accessibility to use window shortcuts.", completion); return }
+            guard let pid else { finish("No foreground app window.", completion); return }
+            // AX calls to our own process run in place, and AppKit traps when a window moves off the main thread.
+            guard pid != getpid() else { finish("Window Ferry can’t move its own windows.", completion); return }
             let application = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(application, 0.2)
             guard let element = AX.element(application, kAXFocusedWindowAttribute) else {
-                DispatchQueue.main.async { completion("The foreground app exposes no focused window.") }; return
+                finish("The foreground app exposes no focused window.", completion); return
             }
             let id = WindowID(pid: pid, element: element)
-            let window = AX.inspect(id, app: apps[pid] ?? "App", displays: configuration.displays)
-            let target: String?
-            if let direction, let source = window?.displayID {
-                target = Geometry.adjacent(to: source, direction: direction, displays: configuration.displays, ignored: configuration.ignored)?.id
-            } else { target = here }
-            guard let target else { DispatchQueue.main.async { completion("No available destination display.") }; return }
-            performMove(id, targetID: target, restore: false, activate: true) { result in
-                let message: String
-                switch result { case .success(let result): message = result.note ?? "Window moved."
-                case .failure(let error): message = error.message }
-                DispatchQueue.main.async { completion(message) }
+            var target = here
+            if let direction {
+                target = AX.inspect(id, app: apps[pid] ?? "App", displays: configuration.displays)?.displayID.flatMap {
+                    Geometry.adjacent(to: $0, direction: direction, displays: configuration.displays, ignored: configuration.ignored)?.id
+                }
+            }
+            guard let target else { finish("No available destination display.", completion); return }
+            performMove(id, targetID: target, restore: false) { [self] result in
+                // The app is already frontmost; raising keeps the moved window above others on the new display.
+                if case .success = result { _ = AXUIElementPerformAction(element, kAXRaiseAction as CFString) }
+                finish(result, targetID: target, completion)
             }
         }
     }
 
-    private func performMove(_ id: WindowID, targetID: String, restore: Bool, activate: Bool,
-                             completion: @escaping (Result<MoveSuccess, MoveError>) -> Void) {
-        func fail(_ message: String) { completion(.failure(MoveError(message: message))) }
-        guard AXIsProcessTrusted() else { fail("Enable Accessibility to move windows."); return }
+    /// Restores if asked, places, then confirms. Success carries whether the window is larger than the display.
+    private func performMove(_ id: WindowID, targetID: String, restore: Bool, completion: @escaping @Sendable (Result<Bool, Error>) -> Void) {
+        do {
+            if restore, try check(id, targetID).window.minimized == true {
+                let result = AXUIElementSetAttributeValue(id.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                guard result == .success else { throw MoveError(AX.errorText(result)) }
+                waitUntilRestored(id) { [self] in performMove(id, targetID: targetID, restore: false, completion: completion) }
+                return
+            }
+            let placement = try place(id, on: targetID)
+            queue.asyncAfter(deadline: .now() + 0.18) { [self] in completion(Result { try verify(placement) }) }
+        } catch { completion(.failure(error)) }
+    }
+
+    /// Restore animations vary in length, so poll (up to 1.5 s) instead of assuming one fixed delay.
+    private func waitUntilRestored(_ id: WindowID, attempts: Int = 6, then: @escaping @Sendable () -> Void) {
+        queue.asyncAfter(deadline: .now() + 0.25) { [self] in
+            if attempts > 1, AX.value(id.element, kAXMinimizedAttribute) as? Bool == true { waitUntilRestored(id, attempts: attempts - 1, then: then) }
+            else { then() }
+        }
+    }
+
+    private func check(_ id: WindowID, _ targetID: String) throws -> (window: ManagedWindow, target: Display) {
+        guard AXIsProcessTrusted() else { throw MoveError("Enable Accessibility to move windows.") }
         guard let target = configuration.displays.first(where: { $0.id == targetID }), !configuration.ignored.contains(targetID) else {
-            fail("The destination display is disconnected or unavailable."); return
+            throw MoveError("The destination display is disconnected or unavailable.")
         }
         guard let window = AX.inspect(id, app: apps[id.pid] ?? "App", displays: configuration.displays) else {
-            fail("The window is no longer available. Refresh the list."); return
+            throw MoveError("That window is no longer available.")
         }
-        if let reason = window.restriction { fail(reason); return }
-        if window.minimized == true {
-            guard restore else { fail("Minimized window skipped. Use Restore & Move to… explicitly."); return }
-            let result = AXUIElementSetAttributeValue(id.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-            guard result == .success else { fail(AX.errorText(result)); return }
-            queue.asyncAfter(deadline: .now() + 0.25) { [self] in
-                performMove(id, targetID: targetID, restore: false, activate: activate, completion: completion)
-            }
-            return
-        }
-        guard let frame = window.frame else { fail("Window position unavailable."); return }
+        if let reason = window.restriction { throw MoveError(reason) }
+        return (window, target)
+    }
+
+    private func place(_ id: WindowID, on targetID: String) throws -> Placement {
+        let (window, target) = try check(id, targetID)
+        guard window.minimized != true else { throw MoveError("That window is minimized. Use Restore & Move in the Window Ferry panel.") }
+        guard let frame = window.frame else { throw MoveError("Window position unavailable.") }
         let source = configuration.displays.first { $0.id == window.displayID }
-        let resizable = AX.settable(id.element, kAXSizeAttribute)
-        let desired = Geometry.relocated(frame, from: source, to: target, resizable: resizable)
+        let desired = Geometry.relocated(frame, from: source, to: target, resizable: AX.settable(id.element, kAXSizeAttribute))
+        var actual = frame
         if desired.size != frame.size {
             var size = desired.size
-            let value = AXValueCreate(.cgSize, &size)!
             // Apps can impose a minimum size. Continue to move the title bar even if resize is refused.
-            _ = AXUIElementSetAttributeValue(id.element, kAXSizeAttribute as CFString, value)
+            _ = AXUIElementSetAttributeValue(id.element, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!)
+            actual = AX.frame(id.element) ?? frame
         }
         // Recalculate after resize so an app's actual minimum size is respected when positioning it.
-        let actual = AX.frame(id.element) ?? frame
         var point = Geometry.relocated(actual, from: source, to: target, resizable: false).origin
         let result = AXUIElementSetAttributeValue(id.element, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &point)!)
-        guard result == .success else { fail(AX.errorText(result)); return }
-        queue.asyncAfter(deadline: .now() + 0.18) { [self] in
-            guard let currentTarget = configuration.displays.first(where: { $0.id == targetID }),
-                  !configuration.ignored.contains(targetID) else { fail("Display configuration changed during the move."); return }
-            guard let verified = AX.frame(id.element), Geometry.display(for: verified, in: configuration.displays)?.id == currentTarget.id,
-                  abs(verified.minX - point.x) < 8, abs(verified.minY - point.y) < 8 else {
-                fail("The app did not keep the requested position. It may manage its own layout or be in another Space."); return
-            }
-            let oversized = verified.width > currentTarget.usable.width + 2 || verified.height > currentTarget.usable.height + 2
-            if activate {
-                DispatchQueue.main.async {
-                    NSRunningApplication(processIdentifier: id.pid)?.activate(options: [.activateIgnoringOtherApps])
-                }
-                _ = AXUIElementPerformAction(id.element, kAXRaiseAction as CFString)
-            }
-            completion(.success(MoveSuccess(note: oversized ? "Moved the title bar here; the app’s minimum size exceeds this display." : nil)))
+        guard result == .success else { throw MoveError(AX.errorText(result)) }
+        return Placement(id: id, targetID: targetID, origin: point)
+    }
+
+    /// Re-reads the position. Returns whether the window is larger than the display's usable area.
+    private func verify(_ placement: Placement) throws -> Bool {
+        guard let target = configuration.displays.first(where: { $0.id == placement.targetID }),
+              !configuration.ignored.contains(target.id) else { throw MoveError("Display configuration changed during the move.") }
+        guard let frame = AX.frame(placement.id.element), Geometry.display(for: frame, in: configuration.displays)?.id == target.id,
+              abs(frame.minX - placement.origin.x) < 8, abs(frame.minY - placement.origin.y) < 8 else {
+            throw MoveError("The app did not keep the requested position. It may manage its own layout or be in another Space.")
         }
+        return frame.width > target.usable.width + 2 || frame.height > target.usable.height + 2
     }
 }
